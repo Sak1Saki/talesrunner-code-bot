@@ -522,10 +522,11 @@ class Scan:
 
     def send(self, code, path, offset, when, label):
         link = f"https://youtu.be/{self.vid}?t={int(offset)}"
+        stamp = "" if self.mode == "live" else f"🕒 {when:%d/%m %H:%M} น. · "
         discord(content=f"{label}\n```\n{code}\n```",
-                embed={"description": f"[▶️ ดูช่วงที่ไลฟ์แจกโค้ด]({link})\n"
-                                      f"[🎁 เข้าไปหน้าเติมโค้ด]({REDEEM_URL})",
-                       "color": 0xF5A623},
+                embed={"description": f"{stamp}นาทีที่ {hms(offset)} · [▶️ ดูช่วงที่ไลฟ์แจกโค้ด]({link})"
+                                      f" · [🎁 เข้าไปหน้าเติมโค้ด]({REDEEM_URL})",
+                       "color": 0xD8C8EF},
                 image=path)
         discord(content=code)
 
