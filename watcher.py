@@ -45,6 +45,12 @@ LIVE_CHECK_NEAR = int(os.environ.get("LIVE_CHECK_NEAR", "180"))  # seconds betwe
 LIVE_CHECK = int(os.environ.get("LIVE_CHECK", "600"))           # seconds between checks at other times
 # evidence needed before posting: same spelling read cleanly in 2 frames (30 s), or ~8 frames of guessed reads
 THRESHOLD = float(os.environ.get("CODE_THRESHOLD", "4"))
+# two near-identical spellings both read confidently (e.g. G/Q): wait up to this many seconds for a clear winner
+CONTEST_WAIT = int(os.environ.get("CONTEST_WAIT", "90"))
+# a letter OCR often mixes up in the last 8 characters (O/Q, G/Q, C/G, D/O): wait this many seconds from the
+# first sighting before posting, so the other spelling has time to be read (user's choice 17/12/26)
+SETTLE_WAIT = int(os.environ.get("SETTLE_WAIT", "45"))
+LOOKALIKE = set("OQGCD")
 MIN_SCORE = float(os.environ.get("OCR_MIN_SCORE", "0.85"))  # OCR confidence needed for a full-weight read
 # Text that looks like a code but isn't (placeholder in the stream overlay template etc.).
 # More can be added one per line in state/blocked.txt
@@ -293,7 +299,9 @@ def persist(msg):
 # ---------------------------------------------------------------- discord
 
 
-def discord(content=None, embed=None, image=None):
+def discord(content=None, embed=None, image=None, first_only=False):
+    """first_only=True: send only to the first webhook in DISCORD_WEBHOOK_URL (used for ⚠️/✅ bot-status
+    messages, user's choice 16/12/26); everything else goes to every webhook."""
     if not WEBHOOKS:
         log("[discord-dry-run]", content or "", json.dumps(embed, ensure_ascii=False) if embed else "")
         return
@@ -302,7 +310,7 @@ def discord(content=None, embed=None, image=None):
         if image:
             embed["image"] = {"url": "attachment://frame.jpg"}
         payload["embeds"] = [embed]
-    for n, hook in enumerate(WEBHOOKS, 1):
+    for n, hook in enumerate(WEBHOOKS[:1] if first_only else WEBHOOKS, 1):
         for _ in range(4):
             try:
                 if image and os.path.exists(image):
@@ -332,7 +340,7 @@ def recovered():
     global _warned_block
     if _warned_block:
         _warned_block = False
-        discord("✅ บอทกลับมาดูไลฟ์ได้แล้ว ไม่ต้องทำอะไรค่ะ")
+        discord("✅ บอทกลับมาดูไลฟ์ได้แล้ว ไม่ต้องทำอะไรค่ะ", first_only=True)
 
 
 def is_block(err):
@@ -346,6 +354,20 @@ def key_error(err):
     return "\n".join((important[-2:] + lines[-2:]) if important else lines[-4:])[-500:]
 
 
+def short_reason(err):
+    """One short line for Discord, e.g. "NeqVdTHkvvM: Sign in to confirm you're not a bot"."""
+    m = re.search(r"\] ([\w-]{11}): ([^.\n]+)", err)  # "[youtube] <video id>: <first sentence>"
+    if m:
+        line = f"{m.group(1)}: {m.group(2)}"
+    else:
+        lines = [l.strip() for l in err.splitlines() if l.strip()]
+        line = next((l for l in lines if is_block(l)), None) or \
+            next((l for l in lines if "ERROR" in l), lines[-1] if lines else "")
+        line = re.sub(r"^ERROR:\s*", "", line)
+    line = line.replace("’", "'").replace("`", "'")
+    return line[:100] + ("…" if len(line) > 100 else "")
+
+
 def warn_blocked(err):
     global _warned_block
     if _warned_block:
@@ -356,7 +378,10 @@ def warn_blocked(err):
                "ดูวิธีแก้ในหัวข้อ \"ถ้า YouTube บล็อก\" ใน README")
     else:
         msg = "⚠️ ดึงภาพไลฟ์ไม่ได้มาหลายนาทีแล้ว บอทกำลังลองใหม่เรื่อยๆ"
-    discord(msg + "\n```" + key_error(err) + "```")
+    # thin message (user's choice 16/12/26): one small grey line instead of the long error box;
+    # the full error is still in the GitHub log
+    reason = short_reason(err)
+    discord(msg + (f"\n-# {reason}" if reason else ""), first_only=True)
 
 
 # ---------------------------------------------------------------- youtube
@@ -671,7 +696,7 @@ class Scan:
                 self.sure.add(code)
             cl = next((c for c in self.clusters if any(hamming(code, k) <= 2 for k in c["v"])), None)
             if cl is None:
-                cl = {"v": Counter(), "posted": None}
+                cl = {"v": Counter(), "posted": None, "first": offset}
                 self.clusters.append(cl)
             cl["v"][code] += w
             self.decide(cl, path, offset)
@@ -684,6 +709,20 @@ class Scan:
         if best_n < THRESHOLD or best not in self.sure:
             return
         if cl["posted"] is None:
+            # a look-alike letter at a letter position of the last 8 characters (index 5, 7, 9, 11): the other
+            # spelling may not have been read yet (17/12/26: NORD2B7V5C8O posted 15 s in, Q was right)
+            # -> wait SETTLE_WAIT seconds from the first sighting so the check below can see it
+            if any(best[i] in LOOKALIKE for i in range(5, 12, 2)) and \
+                    offset - cl.get("first", offset) < SETTLE_WAIT:
+                return
+            # a near-identical spelling also read confidently (G/Q, 16/12/26: TART9N3G6M2T posted, Q was right)
+            # -> wait until one leads by THRESHOLD, the same rule as a correction; after CONTEST_WAIT seconds of
+            # no clear winner, post the leader anyway (a wrong one can still be corrected) so no code is lost
+            rival = max((n for k, n in cl["v"].items() if k != best and k in self.sure), default=0)
+            if best_n - rival < THRESHOLD:
+                cl.setdefault("contest_from", offset)
+                if offset - cl["contest_from"] < CONTEST_WAIT:
+                    return
             cl["posted"] = best
             self.publish(best, path, offset)
         elif best != cl["posted"] and best_n >= cl["v"][cl["posted"]] + THRESHOLD:
@@ -702,7 +741,7 @@ class Scan:
     def publish(self, code, path, offset, wrong=None):
         when = datetime.fromtimestamp(self.start_ts + offset, ICT)
         log(f"CODE {code}  at {when:%H:%M} (+{hms(offset)})" + (f"  (correcting {wrong})" if wrong else ""))
-        label = {"live": "🎁 โค้ดใหม่", "rescan": "🔁 โค้ดที่ตกหล่น (สแกนย้อนหลัง)", "test": "🧪 ทดสอบ"}[self.mode]
+        label = {"live": "📣 โค้ดใหม่", "rescan": "🔁 โค้ดที่ตกหล่น (สแกนย้อนหลัง)", "test": "🧪 ทดสอบ"}[self.mode]
         if wrong:
             label = f"✏️ แก้ไข: โค้ดที่ส่งไปก่อนหน้า `{wrong}` อ่านผิด ที่ถูกคือ"
         if self.mode == "test":
@@ -730,13 +769,14 @@ class Scan:
         # live posts arrive within a minute, so Discord's own timestamp already shows the time;
         # rescan/test posts come later, so they keep when the code was on screen
         stamp = "" if self.mode == "live" else f"🕒 {when:%d/%m %H:%M} น. · "
-        discord(content=f"{label}\n```\n{code}\n```",  # code box: one-click copy button on a computer
+        # `inline code` after the label: on a phone, tapping the grey box copies just the code;
+        # the code box below has a one-click copy button on a computer
+        # (user's choice 15/12/26: one message only, the separate code-only message was removed)
+        discord(content=f"{label} `{code}`\n```\n{code}\n```",
                 embed={"description": f"{stamp}นาทีที่ {hms(offset)} · [▶️ ดูช่วงนี้]({link})"
                                       f" · [🎁 เติมโค้ด]({REDEEM_URL})",
-                       "color": 0xF5A623},
+                       "color": 0x3498DB},  # blue side bar (user's choice 14/12/26; was orange 0xF5A623)
                 image=path)
-        # the code goes alone in its own message, so on a phone "long-press → Copy Text" copies just the code
-        discord(content=code)
 
 
 def run_frames(url, scan, offset_fn, deadline, attempt=0):
